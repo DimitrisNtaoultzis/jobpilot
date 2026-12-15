@@ -33,7 +33,7 @@ from .resource_agent import (
     recover_submit_call,
     select_resources,
 )
-from .schemas import AnalyzeResponse, IncompleteStep, SkillResources
+from .schemas import AnalysisStep, AnalyzeResponse, IncompleteStep, SkillResources
 
 logger = logging.getLogger(__name__)
 
@@ -301,6 +301,17 @@ def route_after_letter(state: AnalysisState) -> str:
     the user can ask again later; finishing would force a whole new analysis.
     """
     return END if state["cover_letter"] is not None else "human_review"
+
+
+# The progress step that each node belongs to, for /analyze/stream. Nodes that are not
+# here (compare, apply_resource_plan, human_review) take no noticeable time.
+STEP_BY_NODE: dict[str, AnalysisStep] = {
+    "extract": "extracting_skills",
+    "gap_analysis": "reviewing_gaps",
+    "prefetch_resources": "finding_resources",
+    "resource_agent": "finding_resources",
+    "run_tools": "finding_resources",
+}
 
 
 def build_graph(checkpointer: BaseCheckpointSaver | None = None) -> CompiledStateGraph:

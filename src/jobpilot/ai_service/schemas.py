@@ -11,6 +11,10 @@ Priority = Literal["must_have", "nice_to_have"]
 # Steps of the analysis that can fail without failing the whole analysis
 IncompleteStep = Literal["gap_review", "resources"]
 
+# The progress that /analyze/stream reports. Names of our API, not of the graph's nodes:
+# the graph can change without breaking the clients.
+AnalysisStep = Literal["extracting_skills", "reviewing_gaps", "finding_resources"]
+
 # Length limits in characters, so that one request fits Groq's free tier (8K tokens/minute).
 # Measured: ~3.5 chars per input token for English text. Budget: 8,000 tokens minus ~1,000
 # output, ~500 prompt/schema and ~500 margin leaves ~6,000 tokens (~21,000 chars) for both
@@ -80,6 +84,19 @@ class AnalysisRun(BaseModel):
 
     thread_id: uuid.UUID
     analysis: AnalyzeResponse
+
+
+class StepEvent(BaseModel):
+    """Data of a "step" event of /analyze/stream: this step has just started."""
+
+    step: AnalysisStep
+
+
+class ErrorEvent(BaseModel):
+    """Data of an "error" event of /analyze/stream: the analysis failed, the stream ends."""
+
+    detail: str
+    retry_after: int | None  # seconds to wait before a new try, if we know
 
 
 class ReviewDecision(BaseModel):

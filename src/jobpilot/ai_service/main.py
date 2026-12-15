@@ -15,6 +15,7 @@ from contextlib import asynccontextmanager
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.sse import EventSourceResponse, ServerSentEvent
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph.state import CompiledStateGraph
@@ -25,10 +26,17 @@ from psycopg_pool import ConnectionPool
 from .checkpoints import open_checkpointer
 from .config import get_settings
 from .embeddings import get_embedding_model
-from .graph import AnalysisContext, build_graph
+from .graph import STEP_BY_NODE, AnalysisContext, build_graph
 from .llm import get_chat_model, get_retry_after
 from .retrieval import ResourceFinder
-from .schemas import AnalysisRun, AnalyzeRequest, ResumeResponse, ReviewDecision
+from .schemas import (
+    AnalysisRun,
+    AnalyzeRequest,
+    ErrorEvent,
+    ResumeResponse,
+    ReviewDecision,
+    StepEvent,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +125,25 @@ def thread_config(thread_id: uuid.UUID) -> RunnableConfig:
     return {"configurable": {"thread_id": str(thread_id)}}
 
 
+def analysis_error(exc: Exception) -> HTTPException:
+    """The safe answer for a failed analysis; call it from an except block (it logs)."""
+    if isinstance(exc, HTTPException):
+        return exc  # the 503 of run_slot: not a graph error
+    # Service boundary: log the full traceback, return a safe message to the client.
+    # Log the error, never the texts: CVs contain personal data.
+    # (A failed resource search never gets here: the graph degrades gracefully.)
+    logger.exception("Analysis graph failed")
+    retry_after = get_retry_after(exc)
+    if retry_after is not None:
+        # 503, not 429: the limit is on our Groq account, not on this client's requests
+        return HTTPException(
+            status_code=503,
+            detail="The AI model is busy. Try again later.",
+            headers={"Retry-After": str(retry_after)},
+        )
+    return HTTPException(status_code=502, detail="The AI model could not analyze this request.")
+
+
 @app.get("/health")
 def health() -> dict[str, str]:
     """Liveness check: the service is up and answering requests."""
@@ -148,27 +175,63 @@ async def analyze(
             paused_state = await graph.ainvoke(
                 payload.model_dump(), thread_config(thread_id), context=context
             )
-    except HTTPException:
-        raise  # the 503 of run_slot: not a graph error
     except Exception as exc:
-        # Service boundary: log the full traceback, return a safe message to the client.
-        # Log the error, never the texts: CVs contain personal data.
-        # (A failed resource search never gets here: the graph degrades gracefully.)
-        logger.exception("Analysis graph failed")
-        retry_after = get_retry_after(exc)
-        if retry_after is not None:
-            # 503, not 429: the limit is on our Groq account, not on this client's requests
-            raise HTTPException(
-                status_code=503,
-                detail="The AI model is busy. Try again later.",
-                headers={"Retry-After": str(retry_after)},
-            ) from exc
-        raise HTTPException(
-            status_code=502, detail="The AI model could not analyze this request."
-        ) from exc
+        raise analysis_error(exc) from exc
 
     # The run stopped at human_review: the analysis is ready for the user to review
     return AnalysisRun(thread_id=thread_id, analysis=paused_state["result"])
+
+
+@app.post("/analyze/stream", response_class=EventSourceResponse)
+async def stream_analysis(
+    payload: AnalyzeRequest,
+    model: Annotated[BaseChatModel, Depends(get_chat_model)],
+    finder: Annotated[ResourceFinder, Depends(get_resource_finder)],
+    graph: Annotated[CompiledStateGraph, Depends(get_analysis_graph)],
+    run_lock: Annotated[asyncio.Lock, Depends(get_run_lock)],
+) -> AsyncIterator[ServerSentEvent]:
+    """The same analysis as /analyze, with its progress as Server-Sent Events.
+
+    Events: "queued" (another run is active), "step" (StepEvent), and at the end either
+    "result" (AnalysisRun) or "error" (ErrorEvent). The status is already 200 when the
+    run starts, so a failure can only be an event. If the client leaves, the run is
+    cancelled and its slot is freed.
+    """
+    context = AnalysisContext(model=model, find_resources=finder)
+    thread_id = uuid.uuid4()
+    if run_lock.locked():
+        yield ServerSentEvent(event="queued", data={})
+    state = {}
+    current_step = None
+    try:
+        async with run_slot(run_lock):
+            # "tasks": one item when a node starts and one when it ends.
+            # "values": the whole state after every step; the last one is the final state.
+            async for mode, item in graph.astream(
+                payload.model_dump(),
+                thread_config(thread_id),
+                context=context,
+                stream_mode=["tasks", "values"],
+            ):
+                if mode == "values":
+                    state = item
+                    continue
+                # Only the node's name leaves the service: its input holds the CV
+                step = STEP_BY_NODE.get(item["name"])
+                if step is None or step == current_step:
+                    continue
+                current_step = step
+                yield ServerSentEvent(event="step", data=StepEvent(step=step))
+    except Exception as exc:
+        error = analysis_error(exc)
+        retry_after = (error.headers or {}).get("Retry-After")
+        yield ServerSentEvent(
+            event="error", data=ErrorEvent(detail=error.detail, retry_after=retry_after)
+        )
+        return
+    yield ServerSentEvent(
+        event="result", data=AnalysisRun(thread_id=thread_id, analysis=state["result"])
+    )
 
 
 @app.post("/analyze/{thread_id}/resume")
