@@ -17,10 +17,12 @@ from langgraph.types import interrupt
 from .cover_letter import write_cover_letter
 from .extraction import extract_skills
 from .gap_analysis import GapReview, apply_gap_review, review_gaps
+from .llm import get_failed_generation
 from .matching import compare_skills
 from .resource_agent import (
     LAST_TURN_REMINDER,
     MAX_AGENT_TURNS,
+    PREFETCH_LIMIT,
     SEARCH_LIMIT,
     TOOLS,
     SearchLearningResources,
@@ -28,9 +30,10 @@ from .resource_agent import (
     build_messages,
     format_results,
     parse_plan,
+    recover_submit_call,
     select_resources,
 )
-from .schemas import AnalyzeResponse, SkillResources
+from .schemas import AnalyzeResponse, IncompleteStep, SkillResources
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +94,11 @@ class AnalysisContext:
     find_resources: FindResources
 
 
+def mark_incomplete(result: AnalyzeResponse, step: IncompleteStep) -> AnalyzeResponse:
+    """A copy of the result that says this step failed and a fallback was used."""
+    return result.model_copy(update={"incomplete_steps": [*result.incomplete_steps, step]})
+
+
 async def extract(state: AnalysisState, runtime: Runtime[AnalysisContext]) -> dict[str, Any]:
     """Node: the LLM extracts the skills of the job posting and of the CV."""
     extraction = await extract_skills(
@@ -121,6 +129,7 @@ async def gap_analysis(state: AnalysisState, runtime: Runtime[AnalysisContext]) 
         # skill as a must_have gap, so skill_gaps stays complete and consistent.
         logger.exception("Gap review failed")
         review = GapReview(covered=[], gaps=[])
+        result = mark_incomplete(result, "gap_review")
     return {"result": apply_gap_review(result, state["cv_skills"], review)}
 
 
@@ -132,12 +141,13 @@ async def prefetch_resources(
     try:
         # Blocking work (embedding, sync query) in a worker thread: the event loop
         # keeps serving other requests meanwhile.
-        found = await asyncio.to_thread(runtime.context.find_resources, gaps, SEARCH_LIMIT)
+        found = await asyncio.to_thread(runtime.context.find_resources, gaps, PREFETCH_LIMIT)
     except Exception:
         # Graceful degradation: the skill analysis is useful on its own, so keep it
         # without resources (the agent could not search either without the database).
         logger.exception("Learning resource search failed")
-        return {}  # no found_resources: route_after_prefetch goes to END
+        # No found_resources: route_after_prefetch skips the agent
+        return {"result": mark_incomplete(state["result"], "resources")}
     return {"found_resources": found, "messages": build_messages(gaps, found)}
 
 
@@ -157,11 +167,16 @@ async def resource_agent(state: AnalysisState, runtime: Runtime[AnalysisContext]
     model = runtime.context.model.bind_tools(tools, tool_choice="required")
     try:
         answer = await model.ainvoke(messages)
-    except Exception:
-        # Graceful degradation: no new AI message, so apply_resource_plan finds no plan
-        # and falls back to the top prefetch result for every gap.
-        logger.exception("Resource agent failed")
-        return {"agent_turns": turn}
+    except Exception as exc:
+        # The model may have written a good plan as text instead of calling the tool
+        rejected = get_failed_generation(exc)
+        answer = recover_submit_call(rejected) if rejected else None
+        if answer is None:
+            # Graceful degradation: no new AI message, so apply_resource_plan finds no
+            # plan and falls back to the top prefetch result for every gap.
+            logger.exception("Resource agent failed")
+            return {"agent_turns": turn}
+        logger.warning("Resource agent: recovered a plan written as text")
     return {"messages": [answer], "agent_turns": turn}
 
 
@@ -199,6 +214,8 @@ def apply_resource_plan(state: AnalysisState) -> dict[str, Any]:
     # No AI message last (the agent failed): no plan, select_resources falls back
     plan = parse_plan(last) if isinstance(last, AIMessage) else None
     resources = select_resources(result.missing_skills, state["found_resources"], plan)
+    if plan is None:
+        result = mark_incomplete(result, "resources")
     # Never mutate the state in place: return a new value and let LangGraph store it.
     return {"result": result.model_copy(update={"learning_resources": resources})}
 

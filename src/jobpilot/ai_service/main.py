@@ -26,7 +26,7 @@ from .checkpoints import open_checkpointer
 from .config import get_settings
 from .embeddings import get_embedding_model
 from .graph import AnalysisContext, build_graph
-from .llm import get_chat_model
+from .llm import get_chat_model, get_retry_after
 from .retrieval import ResourceFinder
 from .schemas import AnalysisRun, AnalyzeRequest, ResumeResponse, ReviewDecision
 
@@ -116,6 +116,14 @@ async def analyze(
         # Log the error, never the texts: CVs contain personal data.
         # (A failed resource search never gets here: the graph degrades gracefully.)
         logger.exception("Analysis graph failed")
+        retry_after = get_retry_after(exc)
+        if retry_after is not None:
+            # 503, not 429: the limit is on our Groq account, not on this client's requests
+            raise HTTPException(
+                status_code=503,
+                detail="The AI model is busy. Try again later.",
+                headers={"Retry-After": str(retry_after)},
+            ) from exc
         raise HTTPException(
             status_code=502, detail="The AI model could not analyze this request."
         ) from exc

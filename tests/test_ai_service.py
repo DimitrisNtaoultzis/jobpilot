@@ -1,7 +1,7 @@
 import uuid
 
 import pytest
-from fakes import FakeModel, FakeResourceFinder, submit_call
+from fakes import FakeModel, FakeResourceFinder, rate_limit_error, submit_call
 from fastapi.testclient import TestClient
 from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import ValidationError
@@ -103,6 +103,7 @@ def test_analyze_returns_the_response_shape(api_client, fake_model):
         "match_score",
         "skill_gaps",
         "learning_resources",
+        "incomplete_steps",
     }
 
 
@@ -116,6 +117,7 @@ def test_analyze_compares_the_extracted_skills(api_client, fake_model):
         "match_score": 0.5,
         "skill_gaps": [{"skill": "Docker", "priority": "nice_to_have"}],  # from the review
         "learning_resources": [],  # the default fake finder finds nothing
+        "incomplete_steps": [],
     }
 
 
@@ -148,6 +150,7 @@ def test_analyze_still_succeeds_when_the_search_fails(api_client, fake_model, fa
     assert response.status_code == 200
     assert response.json()["analysis"]["missing_skills"] == ["Docker"]
     assert response.json()["analysis"]["learning_resources"] == []
+    assert response.json()["analysis"]["incomplete_steps"] == ["resources"]
     assert "database is down" not in response.text
 
 
@@ -168,6 +171,16 @@ def test_analyze_returns_502_when_the_model_fails(api_client, fake_model):
 
     assert response.status_code == 502
     assert "Groq is down" not in response.text  # internal details stay in the logs
+
+
+def test_analyze_returns_503_with_retry_after_when_rate_limited(api_client, fake_model):
+    fake_model.errors[SkillExtraction] = rate_limit_error(retry_after="7")
+
+    response = api_client.post("/analyze", json=VALID_PAYLOAD)
+
+    assert response.status_code == 503
+    assert response.headers["Retry-After"] == "7"
+    assert "secret details" not in response.text
 
 
 def test_analyze_still_succeeds_when_the_gap_review_fails(api_client, fake_model):

@@ -2,7 +2,16 @@ import asyncio
 import uuid
 
 import pytest
-from fakes import TEXT, TOOLS, FakeModel, FakeResourceFinder, search_call, submit_call
+from fakes import (
+    TEXT,
+    TOOLS,
+    FakeModel,
+    FakeResourceFinder,
+    rate_limit_error,
+    search_call,
+    submit_call,
+    tool_use_failed_error,
+)
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END
@@ -29,6 +38,7 @@ from jobpilot.ai_service.graph import (
 from jobpilot.ai_service.resource_agent import (
     LAST_TURN_REMINDER,
     MAX_AGENT_TURNS,
+    PREFETCH_LIMIT,
     SEARCH_LIMIT,
 )
 from jobpilot.ai_service.schemas import AnalyzeResponse, ResourceMatch, SkillGap, SkillResources
@@ -129,20 +139,21 @@ def test_prefetch_searches_every_gap_and_starts_the_conversation():
         prefetch_resources({**STATE, "result": make_result()}, make_runtime(finder=finder))
     )
 
-    assert finder.calls == [(["Docker"], SEARCH_LIMIT)]
+    assert finder.calls == [(["Docker"], PREFETCH_LIMIT)]
     assert update["found_resources"][0].resources == CATALOG["Docker"]
     system, user = update["messages"]
     assert "https://example.com/k8s" in user.content
 
 
-def test_prefetch_returns_no_update_when_the_search_fails(caplog):
+def test_prefetch_marks_the_resources_as_incomplete_when_the_search_fails(caplog):
     finder = FakeResourceFinder(error=RuntimeError("database is down"))
 
     update = asyncio.run(
         prefetch_resources({**STATE, "result": make_result()}, make_runtime(finder=finder))
     )
 
-    assert update == {}  # no found_resources: the graph skips the agent
+    assert set(update) == {"result"}  # no found_resources: the graph skips the agent
+    assert update["result"].incomplete_steps == ["resources"]
     assert "Learning resource search failed" in caplog.text
 
 
@@ -175,6 +186,32 @@ def test_resource_agent_must_submit_on_its_last_turn():
 
 def test_resource_agent_adds_no_message_when_the_llm_fails(caplog):
     model = FakeModel(turns=[RuntimeError("Groq is down")])
+
+    update = asyncio.run(resource_agent(agent_state(), make_runtime(model=model)))
+
+    assert update == {"agent_turns": 1}
+    assert "Resource agent failed" in caplog.text
+
+
+def test_resource_agent_recovers_a_plan_that_was_written_as_text(caplog):
+    rejected = '{"selections": [{"skill": "Docker", "urls": []}]}'
+    model = FakeModel(turns=[tool_use_failed_error(rejected)])
+    state = agent_state()
+
+    update = asyncio.run(resource_agent(state, make_runtime(model=model)))
+
+    [answer] = update["messages"]
+    assert update["agent_turns"] == 1
+    assert "Resource agent failed" not in caplog.text
+    # The explicit empty choice survives; the fallback would have shown the top result
+    final = {**state, "messages": [*state["messages"], answer], "agent_turns": 1}
+    assert route_after_agent(final) == "apply_resource_plan"
+    [entry] = apply_resource_plan(final)["result"].learning_resources
+    assert entry.resources == []
+
+
+def test_resource_agent_falls_back_when_the_rejected_text_is_not_a_plan(caplog):
+    model = FakeModel(turns=[tool_use_failed_error("Sorry, I cannot do that.")])
 
     update = asyncio.run(resource_agent(agent_state(), make_runtime(model=model)))
 
@@ -236,6 +273,7 @@ def test_apply_resource_plan_puts_the_checked_choice_in_the_result():
 
     [entry] = update["result"].learning_resources
     assert entry.resources == [resource("linux")]  # the invented URL is dropped
+    assert update["result"].incomplete_steps == []
 
 
 def test_apply_resource_plan_falls_back_without_a_plan():
@@ -243,6 +281,7 @@ def test_apply_resource_plan_falls_back_without_a_plan():
 
     [entry] = update["result"].learning_resources
     assert entry.resources == [resource("docker")]  # the top prefetch result
+    assert update["result"].incomplete_steps == ["resources"]
 
 
 DOCKER_IS_A_GAP = GapReview(covered=[], gaps=[ReviewedGap(skill="Docker", priority="must_have")])
@@ -272,6 +311,7 @@ def test_gap_analysis_applies_the_review():
     result = update["result"]
     assert result.matched_skills == ["Python", "SQL"]
     assert result.skill_gaps == [SkillGap(skill="Docker", priority="nice_to_have")]
+    assert result.incomplete_steps == []
 
 
 def test_gap_analysis_keeps_every_gap_as_must_have_when_the_llm_fails(caplog):
@@ -285,6 +325,7 @@ def test_gap_analysis_keeps_every_gap_as_must_have_when_the_llm_fails(caplog):
         SkillGap(skill="SQL", priority="must_have"),
         SkillGap(skill="Docker", priority="must_have"),
     ]
+    assert result.incomplete_steps == ["gap_review"]
     assert "Gap review failed" in caplog.text
 
 
@@ -330,7 +371,7 @@ def test_graph_runs_all_nodes_when_skills_are_missing():
     result = final_state["result"]
     assert result.missing_skills == ["Docker"]
     assert result.learning_resources == [DOCKER_RESOURCES]
-    assert finder.calls == [(["Docker"], SEARCH_LIMIT)]  # only the prefetch
+    assert finder.calls == [(["Docker"], PREFETCH_LIMIT)]  # only the prefetch
 
 
 def test_graph_skips_the_search_when_nothing_is_missing():
@@ -405,13 +446,12 @@ def test_graph_lets_the_agent_search_again_before_it_submits():
     assert entry.resources == [resource("docker-book"), resource("docker")]
     # The 2nd LLM call saw its search answered: AI tool call, then the ToolMessage
     second_call = model.tool_calls_made()[1]
-    assert isinstance(second_call.messages[-1], ToolMessage)
+    assert any(isinstance(message, ToolMessage) for message in second_call.messages)
 
 
 def test_graph_forces_a_submit_when_the_agent_runs_out_of_turns():
     model = docker_gap_model(
-        search_call("Docker containers tutorial"),
-        search_call("Docker for beginners"),
+        *[search_call(f"Docker tutorial {n}") for n in range(MAX_AGENT_TURNS - 1)],
         submit_call(Docker=[url("docker")]),
     )
 
@@ -419,8 +459,21 @@ def test_graph_forces_a_submit_when_the_agent_runs_out_of_turns():
 
     calls = model.tool_calls_made()
     assert len(calls) == MAX_AGENT_TURNS
-    assert [len(call.tools) for call in calls] == [2, 2, 1]  # the last turn: submit only
+    # Both tools on every turn, except the last one: submit only
+    assert [len(call.tools) for call in calls] == [2] * (MAX_AGENT_TURNS - 1) + [1]
     assert final_state["result"].learning_resources == [DOCKER_RESOURCES]
+
+
+def test_graph_reports_every_step_that_failed():
+    model = FakeModel(
+        SkillExtraction(job_skills=["Docker"], cv_skills=["Python"]),
+        errors={GapReview: rate_limit_error()},
+        turns=[rate_limit_error()],
+    )
+
+    final_state = run_graph(model, FakeResourceFinder(catalog=CATALOG))
+
+    assert final_state["result"].incomplete_steps == ["gap_review", "resources"]
 
 
 def test_graph_falls_back_to_the_top_result_when_the_agent_fails():
@@ -469,7 +522,7 @@ def test_graph_writes_the_letter_when_the_user_asks_for_it():
     # The analysis came from the checkpoint: the letter was the only new LLM call
     assert len(model.calls) == calls_before_resume + 1
     assert model.calls[-1].schema is TEXT
-    assert finder.calls == [(["Docker"], SEARCH_LIMIT)]  # no search again either
+    assert finder.calls == [(["Docker"], PREFETCH_LIMIT)]  # no search again either
     assert final_state["result"].learning_resources == [DOCKER_RESOURCES]
     assert analysis_graph.get_state(config).next == ()  # the run is finished
 

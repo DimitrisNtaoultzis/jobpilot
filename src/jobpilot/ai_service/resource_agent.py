@@ -4,6 +4,8 @@ Flow: the graph prefetches resources for every gap, then the LLM may search agai
 better queries and finally submits its choice. Python checks that choice before use.
 """
 
+import uuid
+
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from pydantic import BaseModel, Field, ValidationError
 
@@ -12,8 +14,10 @@ from jobpilot.skills import normalize_skill
 from .schemas import ResourceMatch, SkillResources
 
 # The LLM gets at most this many turns; each turn resends the whole history (tokens).
-MAX_AGENT_TURNS = 3
-# Results per search: more than we show the user, so the LLM has something to choose from.
+MAX_AGENT_TURNS = 2
+# Prefetch results per gap: every agent turn resends all of them, so keep it small.
+PREFETCH_LIMIT = 3
+# Results per agent search: more to choose from, because the prefetch was not enough.
 SEARCH_LIMIT = 5
 # Resources per skill in the final answer
 MAX_RESOURCES_PER_SKILL = 3
@@ -69,8 +73,8 @@ Your task:
 - Leave out results about other topics, even related ones: a Kubernetes course is not a
   Docker course.
 - If no result for a gap is relevant, you may call SearchLearningResources with a better
-  query. You can search at most {MAX_AGENT_TURNS - 1} times in total, so search only when
-  it can help.
+  query. Searches allowed in total, for all gaps together: {MAX_AGENT_TURNS - 1}. Search
+  only when it can help.
 - If nothing relevant exists for a gap, choose an empty list for it. Nothing is better
   than an off-topic resource.
 - Finish by calling SubmitLearningPlan once, with one selection for every skill gap,
@@ -123,6 +127,25 @@ def parse_plan(message: AIMessage) -> SubmitLearningPlan | None:
             except ValidationError:
                 return None
     return None
+
+
+def recover_submit_call(text: str) -> AIMessage | None:
+    """Rebuild the SubmitLearningPlan call from a plan the LLM wrote as plain text, or None.
+
+    gpt-oss sometimes writes the arguments of the call as its answer instead of calling
+    the tool. The schema decides if the text is a plan; select_resources still checks
+    the URLs, exactly as for a normal call.
+    """
+    try:
+        plan = SubmitLearningPlan.model_validate_json(text)
+    except ValidationError:  # also raised for text that is not JSON
+        return None
+    tool_call = {
+        "name": SubmitLearningPlan.__name__,
+        "args": plan.model_dump(),
+        "id": f"recovered_{uuid.uuid4()}",
+    }
+    return AIMessage(content="", tool_calls=[tool_call])
 
 
 def select_resources(

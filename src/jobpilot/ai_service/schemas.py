@@ -8,6 +8,9 @@ from pydantic import BaseModel, ConfigDict, Field
 # How important a missing skill is for the job (shared by the API and the LLM schema)
 Priority = Literal["must_have", "nice_to_have"]
 
+# Steps of the analysis that can fail without failing the whole analysis
+IncompleteStep = Literal["gap_review", "resources"]
+
 # Length limits in characters, so that one request fits Groq's free tier (8K tokens/minute).
 # Measured: ~3.5 chars per input token for English text. Budget: 8,000 tokens minus ~1,000
 # output, ~500 prompt/schema and ~500 margin leaves ~6,000 tokens (~21,000 chars) for both
@@ -63,6 +66,9 @@ class AnalyzeResponse(BaseModel):
     # One entry per missing skill. Empty when nothing is missing, or when the search
     # failed: the skill analysis is still useful without it (graceful degradation).
     learning_resources: list[SkillResources] = Field(default_factory=list)
+    # Steps that failed (e.g. Groq's rate limit) and were replaced by a simple fallback.
+    # Not empty: tell the user that the analysis is incomplete and can be run again.
+    incomplete_steps: list[IncompleteStep] = Field(default_factory=list)
 
 
 class AnalysisRun(BaseModel):
