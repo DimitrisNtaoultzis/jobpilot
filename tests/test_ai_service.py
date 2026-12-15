@@ -1,5 +1,7 @@
+import asyncio
 import uuid
 
+import httpx2
 import pytest
 from fakes import FakeModel, FakeResourceFinder, rate_limit_error, submit_call
 from fastapi.testclient import TestClient
@@ -10,7 +12,12 @@ from jobpilot.ai_service.extraction import SkillExtraction
 from jobpilot.ai_service.gap_analysis import GapReview, ReviewedGap
 from jobpilot.ai_service.graph import build_graph
 from jobpilot.ai_service.llm import get_chat_model
-from jobpilot.ai_service.main import app, get_analysis_graph, get_resource_finder
+from jobpilot.ai_service.main import (
+    app,
+    get_analysis_graph,
+    get_resource_finder,
+    get_run_lock,
+)
 from jobpilot.ai_service.schemas import (
     MAX_CV_LENGTH,
     MAX_JOB_DESCRIPTION_LENGTH,
@@ -80,6 +87,15 @@ def in_memory_graph():
     app.dependency_overrides[get_analysis_graph] = lambda: graph
     yield graph
     app.dependency_overrides.pop(get_analysis_graph)
+
+
+@pytest.fixture(autouse=True)
+def run_lock():
+    """Every test gets its own lock: an asyncio.Lock cannot be shared between event loops."""
+    lock = asyncio.Lock()
+    app.dependency_overrides[get_run_lock] = lambda: lock
+    yield lock
+    app.dependency_overrides.pop(get_run_lock)
 
 
 def test_health(api_client):
@@ -322,3 +338,84 @@ def test_review_decision_accepts_a_boolean():
 def test_review_decision_rejects_anything_but_one_boolean(body):
     with pytest.raises(ValidationError):
         ReviewDecision.model_validate(body)
+
+
+# --- One graph run at a time ---
+
+
+class SlowGraph:
+    """Wraps the real graph: every run takes a moment, and overlapping runs are counted."""
+
+    def __init__(self, graph):
+        self.graph = graph
+        self.active = 0
+        self.max_active = 0
+
+    async def aget_state(self, config):
+        return await self.graph.aget_state(config)
+
+    async def ainvoke(self, *args, **kwargs):
+        self.active += 1
+        self.max_active = max(self.max_active, self.active)
+        try:
+            await asyncio.sleep(0.05)  # lets the other requests run meanwhile
+            return await self.graph.ainvoke(*args, **kwargs)
+        finally:
+            self.active -= 1
+
+
+@pytest.fixture
+def slow_graph(in_memory_graph):
+    graph = SlowGraph(in_memory_graph)
+    app.dependency_overrides[get_analysis_graph] = lambda: graph
+    return graph  # in_memory_graph removes the override
+
+
+def post_together(*requests):
+    """Send several (path, body) POST requests at the same time, in one event loop.
+
+    TestClient is synchronous: it would send them one after the other.
+    """
+
+    async def send_all():
+        transport = httpx2.ASGITransport(app=app)
+        async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+            return await asyncio.gather(*(client.post(path, json=body) for path, body in requests))
+
+    return asyncio.run(send_all())
+
+
+def test_two_resumes_at_the_same_time_write_one_letter(api_client, fake_model, slow_graph):
+    thread_id = start_analysis(api_client)
+    request = (f"/analyze/{thread_id}/resume", {"write_letter": True})
+
+    responses = post_together(request, request)
+
+    assert sorted(response.status_code for response in responses) == [200, 409]
+    assert len(fake_model.text_calls_made()) == 1
+
+
+def test_two_analyses_never_run_at_the_same_time(fake_model, slow_graph):
+    responses = post_together(("/analyze", VALID_PAYLOAD), ("/analyze", VALID_PAYLOAD))
+
+    assert [response.status_code for response in responses] == [200, 200]
+    assert slow_graph.max_active == 1
+
+
+def test_a_request_that_waits_too_long_gets_503(fake_model, slow_graph, monkeypatch):
+    monkeypatch.setattr("jobpilot.ai_service.main.RUN_WAIT_SECONDS", 0.01)
+
+    responses = post_together(("/analyze", VALID_PAYLOAD), ("/analyze", VALID_PAYLOAD))
+
+    assert sorted(response.status_code for response in responses) == [200, 503]
+    [busy] = [response for response in responses if response.status_code == 503]
+    assert int(busy.headers["Retry-After"]) > 0
+
+
+def test_a_failed_analysis_lets_the_next_one_run(api_client, fake_model, run_lock):
+    fake_model.errors[SkillExtraction] = RuntimeError("Groq is down")
+    assert api_client.post("/analyze", json=VALID_PAYLOAD).status_code == 502
+
+    assert not run_lock.locked()
+    fake_model.errors.clear()
+    assert api_client.post("/analyze", json=VALID_PAYLOAD).status_code == 200
