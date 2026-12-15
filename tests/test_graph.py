@@ -29,6 +29,7 @@ from jobpilot.ai_service.graph import (
 from jobpilot.ai_service.resource_agent import (
     LAST_TURN_REMINDER,
     MAX_AGENT_TURNS,
+    PREFETCH_LIMIT,
     SEARCH_LIMIT,
 )
 from jobpilot.ai_service.schemas import AnalyzeResponse, ResourceMatch, SkillGap, SkillResources
@@ -129,7 +130,7 @@ def test_prefetch_searches_every_gap_and_starts_the_conversation():
         prefetch_resources({**STATE, "result": make_result()}, make_runtime(finder=finder))
     )
 
-    assert finder.calls == [(["Docker"], SEARCH_LIMIT)]
+    assert finder.calls == [(["Docker"], PREFETCH_LIMIT)]
     assert update["found_resources"][0].resources == CATALOG["Docker"]
     system, user = update["messages"]
     assert "https://example.com/k8s" in user.content
@@ -330,7 +331,7 @@ def test_graph_runs_all_nodes_when_skills_are_missing():
     result = final_state["result"]
     assert result.missing_skills == ["Docker"]
     assert result.learning_resources == [DOCKER_RESOURCES]
-    assert finder.calls == [(["Docker"], SEARCH_LIMIT)]  # only the prefetch
+    assert finder.calls == [(["Docker"], PREFETCH_LIMIT)]  # only the prefetch
 
 
 def test_graph_skips_the_search_when_nothing_is_missing():
@@ -469,7 +470,7 @@ def test_graph_writes_the_letter_when_the_user_asks_for_it():
     # The analysis came from the checkpoint: the letter was the only new LLM call
     assert len(model.calls) == calls_before_resume + 1
     assert model.calls[-1].schema is TEXT
-    assert finder.calls == [(["Docker"], SEARCH_LIMIT)]  # no search again either
+    assert finder.calls == [(["Docker"], PREFETCH_LIMIT)]  # no search again either
     assert final_state["result"].learning_resources == [DOCKER_RESOURCES]
     assert analysis_graph.get_state(config).next == ()  # the run is finished
 

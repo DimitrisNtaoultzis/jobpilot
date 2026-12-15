@@ -13,7 +13,9 @@ from .schemas import ResourceMatch, SkillResources
 
 # The LLM gets at most this many turns; each turn resends the whole history (tokens).
 MAX_AGENT_TURNS = 3
-# Results per search: more than we show the user, so the LLM has something to choose from.
+# Prefetch results per gap: every agent turn resends all of them, so keep it small.
+PREFETCH_LIMIT = 3
+# Results per agent search: more to choose from, because the prefetch was not enough.
 SEARCH_LIMIT = 5
 # Resources per skill in the final answer
 MAX_RESOURCES_PER_SKILL = 3

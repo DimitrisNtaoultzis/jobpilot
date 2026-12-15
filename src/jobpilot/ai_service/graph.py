@@ -21,6 +21,7 @@ from .matching import compare_skills
 from .resource_agent import (
     LAST_TURN_REMINDER,
     MAX_AGENT_TURNS,
+    PREFETCH_LIMIT,
     SEARCH_LIMIT,
     TOOLS,
     SearchLearningResources,
@@ -132,7 +133,7 @@ async def prefetch_resources(
     try:
         # Blocking work (embedding, sync query) in a worker thread: the event loop
         # keeps serving other requests meanwhile.
-        found = await asyncio.to_thread(runtime.context.find_resources, gaps, SEARCH_LIMIT)
+        found = await asyncio.to_thread(runtime.context.find_resources, gaps, PREFETCH_LIMIT)
     except Exception:
         # Graceful degradation: the skill analysis is useful on its own, so keep it
         # without resources (the agent could not search either without the database).
