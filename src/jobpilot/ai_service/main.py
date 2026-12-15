@@ -32,6 +32,11 @@ from .schemas import AnalysisRun, AnalyzeRequest, ResumeResponse, ReviewDecision
 
 logger = logging.getLogger(__name__)
 
+# How long a request waits for its turn before it gets a 503
+RUN_WAIT_SECONDS = 30
+# Sent as Retry-After with that 503: a typical run takes a few seconds
+BUSY_RETRY_AFTER = 10
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -59,6 +64,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         async with open_checkpointer(database_url) as checkpointer:
             # Compiled here, not at import time: the checkpointer needs an open pool
             app.state.analysis_graph = build_graph(checkpointer)
+            app.state.run_lock = asyncio.Lock()
             yield
     finally:
         pool.close()
@@ -75,6 +81,35 @@ def get_resource_finder(request: Request) -> ResourceFinder:
 def get_analysis_graph(request: Request) -> CompiledStateGraph:
     """The graph compiled at startup (tests replace it via app.dependency_overrides)."""
     return request.app.state.analysis_graph
+
+
+def get_run_lock(request: Request) -> asyncio.Lock:
+    """The lock created at startup (tests replace it via app.dependency_overrides)."""
+    return request.app.state.run_lock
+
+
+@asynccontextmanager
+async def run_slot(lock: asyncio.Lock) -> AsyncIterator[None]:
+    """Hold the only slot for a graph run; 503 if it does not get free in time.
+
+    One run at a time, because one analysis needs almost all of Groq's tokens per minute.
+    It also makes "check the state, then resume" safe: no other request can change the
+    thread in between. The lock lives in this process only: with several workers or
+    replicas it must move to the database (e.g. a Postgres advisory lock).
+    """
+    try:
+        async with asyncio.timeout(RUN_WAIT_SECONDS):
+            await lock.acquire()
+    except TimeoutError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="The service is busy. Try again later.",
+            headers={"Retry-After": str(BUSY_RETRY_AFTER)},
+        ) from exc
+    try:
+        yield
+    finally:
+        lock.release()  # also after an error, or no request could ever run again
 
 
 def thread_config(thread_id: uuid.UUID) -> RunnableConfig:
@@ -95,6 +130,7 @@ async def analyze(
     model: Annotated[BaseChatModel, Depends(get_chat_model)],
     finder: Annotated[ResourceFinder, Depends(get_resource_finder)],
     graph: Annotated[CompiledStateGraph, Depends(get_analysis_graph)],
+    run_lock: Annotated[asyncio.Lock, Depends(get_run_lock)],
 ) -> AnalysisRun:
     """Compare a CV with a job posting: the LLM extracts the skills, plain code compares them,
     and a semantic search suggests learning resources for the missing ones.
@@ -108,9 +144,12 @@ async def analyze(
     # this id, and resuming it later needs the same id.
     thread_id = uuid.uuid4()
     try:
-        paused_state = await graph.ainvoke(
-            payload.model_dump(), thread_config(thread_id), context=context
-        )
+        async with run_slot(run_lock):
+            paused_state = await graph.ainvoke(
+                payload.model_dump(), thread_config(thread_id), context=context
+            )
+    except HTTPException:
+        raise  # the 503 of run_slot: not a graph error
     except Exception as exc:
         # Service boundary: log the full traceback, return a safe message to the client.
         # Log the error, never the texts: CVs contain personal data.
@@ -140,27 +179,34 @@ async def resume_analysis(
     # Not used by the resumed nodes, but part of every run's context
     finder: Annotated[ResourceFinder, Depends(get_resource_finder)],
     graph: Annotated[CompiledStateGraph, Depends(get_analysis_graph)],
+    run_lock: Annotated[asyncio.Lock, Depends(get_run_lock)],
 ) -> ResumeResponse:
     """Continue a paused analysis with the user's decision; write the cover letter if asked.
 
     If the letter fails, the run pauses again (502): the same request can be sent later.
     """
     config = thread_config(thread_id)
-    # Outside the try below: these HTTP errors must not be turned into a 502
-    snapshot = await graph.aget_state(config)
-    if not snapshot.values:
-        raise HTTPException(status_code=404, detail="Analysis not found or expired.")
-    if "human_review" not in snapshot.next:
-        raise HTTPException(status_code=409, detail="This analysis is not waiting for a review.")
-
     context = AnalysisContext(model=model, find_resources=finder)
-    try:
-        state = await graph.ainvoke(Command(resume=decision.model_dump()), config, context=context)
-    except Exception as exc:
-        logger.exception("Resumed analysis graph failed")
-        raise HTTPException(
-            status_code=502, detail="The AI model could not finish this request."
-        ) from exc
+    # The check and the run share one slot: of two simultaneous requests, the second one
+    # checks after the first has finished, and gets a 409 instead of a second letter.
+    async with run_slot(run_lock):
+        # Outside the try below: these HTTP errors must not be turned into a 502
+        snapshot = await graph.aget_state(config)
+        if not snapshot.values:
+            raise HTTPException(status_code=404, detail="Analysis not found or expired.")
+        if "human_review" not in snapshot.next:
+            raise HTTPException(
+                status_code=409, detail="This analysis is not waiting for a review."
+            )
+        try:
+            state = await graph.ainvoke(
+                Command(resume=decision.model_dump()), config, context=context
+            )
+        except Exception as exc:
+            logger.exception("Resumed analysis graph failed")
+            raise HTTPException(
+                status_code=502, detail="The AI model could not finish this request."
+            ) from exc
 
     if "__interrupt__" in state:
         # write_letter failed and the graph paused at human_review again: retry later
