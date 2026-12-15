@@ -4,11 +4,16 @@ The rest of the service depends only on LangChain's generic BaseChatModel, so th
 provider can change here, and tests can swap in a fake model.
 """
 
-from groq import BadRequestError
+import math
+
+from groq import BadRequestError, RateLimitError
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_groq import ChatGroq
 
 from .config import get_settings
+
+# Seconds to wait after a rate limit when Groq does not say: its token limit is per minute
+DEFAULT_RETRY_AFTER = 60
 
 
 def get_chat_model() -> BaseChatModel:
@@ -39,3 +44,19 @@ def get_failed_generation(error: Exception) -> str | None:
     if not isinstance(details, dict) or details.get("code") != "tool_use_failed":
         return None
     return details.get("failed_generation")
+
+
+def get_retry_after(error: Exception) -> int | None:
+    """How many seconds to wait after a Groq rate limit error (429), or None for other errors.
+
+    We only see this error after the SDK has used up its own retries (max_retries).
+    """
+    if not isinstance(error, RateLimitError):
+        return None
+    try:
+        seconds = float(error.response.headers["retry-after"])
+    except (KeyError, ValueError):  # no header, or not a number
+        return DEFAULT_RETRY_AFTER
+    if not math.isfinite(seconds) or seconds <= 0:
+        return DEFAULT_RETRY_AFTER
+    return math.ceil(seconds)

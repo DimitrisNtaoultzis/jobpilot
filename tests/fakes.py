@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from itertools import count
 
 import httpx
-from groq import BadRequestError
+from groq import BadRequestError, RateLimitError
 from langchain_core.messages import AIMessage
 
 from jobpilot.ai_service.schemas import SkillResources
@@ -147,6 +147,14 @@ def submit_call(**urls_per_skill: list[str]) -> AIMessage:
         {"skill": skill.replace("_", " "), "urls": urls} for skill, urls in urls_per_skill.items()
     ]
     return tool_call_message("SubmitLearningPlan", {"selections": selections})
+
+
+def rate_limit_error(**headers: str) -> RateLimitError:
+    """Groq's 429; rate_limit_error(retry_after="7") sets the Retry-After header."""
+    request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    http_headers = {name.replace("_", "-"): value for name, value in headers.items()}
+    response = httpx.Response(429, request=request, headers=http_headers)
+    return RateLimitError("Error code: 429 - secret details", response=response, body=None)
 
 
 def tool_use_failed_error(failed_generation: str) -> BadRequestError:

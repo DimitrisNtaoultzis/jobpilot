@@ -33,7 +33,7 @@ from .resource_agent import (
     recover_submit_call,
     select_resources,
 )
-from .schemas import AnalyzeResponse, SkillResources
+from .schemas import AnalyzeResponse, IncompleteStep, SkillResources
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +94,11 @@ class AnalysisContext:
     find_resources: FindResources
 
 
+def mark_incomplete(result: AnalyzeResponse, step: IncompleteStep) -> AnalyzeResponse:
+    """A copy of the result that says this step failed and a fallback was used."""
+    return result.model_copy(update={"incomplete_steps": [*result.incomplete_steps, step]})
+
+
 async def extract(state: AnalysisState, runtime: Runtime[AnalysisContext]) -> dict[str, Any]:
     """Node: the LLM extracts the skills of the job posting and of the CV."""
     extraction = await extract_skills(
@@ -124,6 +129,7 @@ async def gap_analysis(state: AnalysisState, runtime: Runtime[AnalysisContext]) 
         # skill as a must_have gap, so skill_gaps stays complete and consistent.
         logger.exception("Gap review failed")
         review = GapReview(covered=[], gaps=[])
+        result = mark_incomplete(result, "gap_review")
     return {"result": apply_gap_review(result, state["cv_skills"], review)}
 
 
@@ -140,7 +146,8 @@ async def prefetch_resources(
         # Graceful degradation: the skill analysis is useful on its own, so keep it
         # without resources (the agent could not search either without the database).
         logger.exception("Learning resource search failed")
-        return {}  # no found_resources: route_after_prefetch goes to END
+        # No found_resources: route_after_prefetch skips the agent
+        return {"result": mark_incomplete(state["result"], "resources")}
     return {"found_resources": found, "messages": build_messages(gaps, found)}
 
 
@@ -207,6 +214,8 @@ def apply_resource_plan(state: AnalysisState) -> dict[str, Any]:
     # No AI message last (the agent failed): no plan, select_resources falls back
     plan = parse_plan(last) if isinstance(last, AIMessage) else None
     resources = select_resources(result.missing_skills, state["found_resources"], plan)
+    if plan is None:
+        result = mark_incomplete(result, "resources")
     # Never mutate the state in place: return a new value and let LangGraph store it.
     return {"result": result.model_copy(update={"learning_resources": resources})}
 

@@ -7,6 +7,7 @@ from fakes import (
     TOOLS,
     FakeModel,
     FakeResourceFinder,
+    rate_limit_error,
     search_call,
     submit_call,
     tool_use_failed_error,
@@ -144,14 +145,15 @@ def test_prefetch_searches_every_gap_and_starts_the_conversation():
     assert "https://example.com/k8s" in user.content
 
 
-def test_prefetch_returns_no_update_when_the_search_fails(caplog):
+def test_prefetch_marks_the_resources_as_incomplete_when_the_search_fails(caplog):
     finder = FakeResourceFinder(error=RuntimeError("database is down"))
 
     update = asyncio.run(
         prefetch_resources({**STATE, "result": make_result()}, make_runtime(finder=finder))
     )
 
-    assert update == {}  # no found_resources: the graph skips the agent
+    assert set(update) == {"result"}  # no found_resources: the graph skips the agent
+    assert update["result"].incomplete_steps == ["resources"]
     assert "Learning resource search failed" in caplog.text
 
 
@@ -271,6 +273,7 @@ def test_apply_resource_plan_puts_the_checked_choice_in_the_result():
 
     [entry] = update["result"].learning_resources
     assert entry.resources == [resource("linux")]  # the invented URL is dropped
+    assert update["result"].incomplete_steps == []
 
 
 def test_apply_resource_plan_falls_back_without_a_plan():
@@ -278,6 +281,7 @@ def test_apply_resource_plan_falls_back_without_a_plan():
 
     [entry] = update["result"].learning_resources
     assert entry.resources == [resource("docker")]  # the top prefetch result
+    assert update["result"].incomplete_steps == ["resources"]
 
 
 DOCKER_IS_A_GAP = GapReview(covered=[], gaps=[ReviewedGap(skill="Docker", priority="must_have")])
@@ -307,6 +311,7 @@ def test_gap_analysis_applies_the_review():
     result = update["result"]
     assert result.matched_skills == ["Python", "SQL"]
     assert result.skill_gaps == [SkillGap(skill="Docker", priority="nice_to_have")]
+    assert result.incomplete_steps == []
 
 
 def test_gap_analysis_keeps_every_gap_as_must_have_when_the_llm_fails(caplog):
@@ -320,6 +325,7 @@ def test_gap_analysis_keeps_every_gap_as_must_have_when_the_llm_fails(caplog):
         SkillGap(skill="SQL", priority="must_have"),
         SkillGap(skill="Docker", priority="must_have"),
     ]
+    assert result.incomplete_steps == ["gap_review"]
     assert "Gap review failed" in caplog.text
 
 
@@ -456,6 +462,18 @@ def test_graph_forces_a_submit_when_the_agent_runs_out_of_turns():
     # Both tools on every turn, except the last one: submit only
     assert [len(call.tools) for call in calls] == [2] * (MAX_AGENT_TURNS - 1) + [1]
     assert final_state["result"].learning_resources == [DOCKER_RESOURCES]
+
+
+def test_graph_reports_every_step_that_failed():
+    model = FakeModel(
+        SkillExtraction(job_skills=["Docker"], cv_skills=["Python"]),
+        errors={GapReview: rate_limit_error()},
+        turns=[rate_limit_error()],
+    )
+
+    final_state = run_graph(model, FakeResourceFinder(catalog=CATALOG))
+
+    assert final_state["result"].incomplete_steps == ["gap_review", "resources"]
 
 
 def test_graph_falls_back_to_the_top_result_when_the_agent_fails():
