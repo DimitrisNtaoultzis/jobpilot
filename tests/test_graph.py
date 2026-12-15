@@ -14,10 +14,12 @@ from fakes import (
 )
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.serde.event_hooks import register_serde_event_listener
 from langgraph.graph import END
 from langgraph.runtime import Runtime
 from langgraph.types import Command
 
+from jobpilot.ai_service.checkpoints import create_serializer
 from jobpilot.ai_service.extraction import SkillExtraction
 from jobpilot.ai_service.gap_analysis import CoveredSkill, GapReview, ReviewedGap
 from jobpilot.ai_service.graph import (
@@ -329,8 +331,9 @@ def test_gap_analysis_keeps_every_gap_as_must_have_when_the_llm_fails(caplog):
     assert "Gap review failed" in caplog.text
 
 
-# The real graph with an in-memory checkpointer: fast, and no database needed
-analysis_graph = build_graph(InMemorySaver())
+# The real graph with an in-memory checkpointer: fast, and no database needed. The
+# serializer is the real one, so a class missing from CHECKPOINT_TYPES fails here too.
+analysis_graph = build_graph(InMemorySaver(serde=create_serializer()))
 
 
 def new_config():
@@ -497,6 +500,31 @@ def test_graph_pauses_for_review_after_the_analysis():
     assert pause.value == paused_state["result"]  # the analysis is what the user reviews
     assert analysis_graph.get_state(config).next == ("human_review",)
     assert model.text_calls_made() == []  # no letter before the user's answer
+
+
+def test_every_class_in_the_state_is_registered_for_the_checkpoints():
+    # The longest path: a search of the agent fills every key of the state
+    model = docker_gap_model(
+        search_call("Docker containers tutorial"),
+        submit_call(Docker=[url("docker")]),
+        text=LETTER,
+    )
+    finder = FakeResourceFinder(catalog=CATALOG)
+    config = new_config()
+    events = []  # one event for every class that is not registered, allowed or blocked
+    unregister = register_serde_event_listener(events.append)
+    try:
+        paused_state = run_graph(model, finder, config)
+        saved = analysis_graph.get_state(config).values
+        final_state = resume_graph(config, {"write_letter": True}, model, finder)
+    finally:
+        unregister()
+
+    assert events == []
+    # A blocked class would come back as a plain dict
+    assert saved["result"] == paused_state["result"]
+    assert saved["found_resources"] == paused_state["found_resources"]
+    assert final_state["cover_letter"] == LETTER
 
 
 def test_graph_pauses_for_review_when_nothing_is_missing():
