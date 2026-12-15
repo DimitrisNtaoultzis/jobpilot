@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import ValidationError
 
+from jobpilot.ai_service.checkpoints import create_serializer
 from jobpilot.ai_service.extraction import SkillExtraction
 from jobpilot.ai_service.gap_analysis import GapReview, ReviewedGap
 from jobpilot.ai_service.graph import build_graph
@@ -86,7 +87,7 @@ def fake_finder():
 @pytest.fixture(autouse=True)
 def in_memory_graph():
     """Every test gets the real graph with an in-memory checkpointer (no database)."""
-    graph = build_graph(InMemorySaver())
+    graph = build_graph(InMemorySaver(serde=create_serializer()))
     app.dependency_overrides[get_analysis_graph] = lambda: graph
     yield graph
     app.dependency_overrides.pop(get_analysis_graph)
