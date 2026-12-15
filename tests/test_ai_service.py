@@ -1,5 +1,7 @@
 import asyncio
+import json
 import uuid
+from contextlib import asynccontextmanager
 
 import httpx2
 import pytest
@@ -13,6 +15,7 @@ from jobpilot.ai_service.gap_analysis import GapReview, ReviewedGap
 from jobpilot.ai_service.graph import build_graph
 from jobpilot.ai_service.llm import get_chat_model
 from jobpilot.ai_service.main import (
+    BUSY_RETRY_AFTER,
     app,
     get_analysis_graph,
     get_resource_finder,
@@ -354,14 +357,24 @@ class SlowGraph:
     async def aget_state(self, config):
         return await self.graph.aget_state(config)
 
-    async def ainvoke(self, *args, **kwargs):
+    @asynccontextmanager
+    async def slow_run(self):
         self.active += 1
         self.max_active = max(self.max_active, self.active)
         try:
             await asyncio.sleep(0.05)  # lets the other requests run meanwhile
-            return await self.graph.ainvoke(*args, **kwargs)
+            yield
         finally:
             self.active -= 1
+
+    async def ainvoke(self, *args, **kwargs):
+        async with self.slow_run():
+            return await self.graph.ainvoke(*args, **kwargs)
+
+    async def astream(self, *args, **kwargs):
+        async with self.slow_run():
+            async for item in self.graph.astream(*args, **kwargs):
+                yield item
 
 
 @pytest.fixture
@@ -402,14 +415,24 @@ def test_two_analyses_never_run_at_the_same_time(fake_model, slow_graph):
     assert slow_graph.max_active == 1
 
 
-def test_a_request_that_waits_too_long_gets_503(fake_model, slow_graph, monkeypatch):
+def hold(lock):
+    """Take the lock, as if another run were active.
+
+    Tests that need a busy service do this instead of racing two requests: which of the
+    two gets the lock first is not fixed (FastAPI resolves sync dependencies in threads).
+    """
+    asyncio.run(lock.acquire())
+
+
+def test_a_request_that_waits_too_long_gets_503(api_client, fake_model, run_lock, monkeypatch):
     monkeypatch.setattr("jobpilot.ai_service.main.RUN_WAIT_SECONDS", 0.01)
+    hold(run_lock)
 
-    responses = post_together(("/analyze", VALID_PAYLOAD), ("/analyze", VALID_PAYLOAD))
+    response = api_client.post("/analyze", json=VALID_PAYLOAD)
 
-    assert sorted(response.status_code for response in responses) == [200, 503]
-    [busy] = [response for response in responses if response.status_code == 503]
-    assert int(busy.headers["Retry-After"]) > 0
+    assert response.status_code == 503
+    assert response.headers["Retry-After"] == str(BUSY_RETRY_AFTER)
+    assert fake_model.calls == []  # nothing ran without the lock
 
 
 def test_a_failed_analysis_lets_the_next_one_run(api_client, fake_model, run_lock):
@@ -419,3 +442,202 @@ def test_a_failed_analysis_lets_the_next_one_run(api_client, fake_model, run_loc
     assert not run_lock.locked()
     fake_model.errors.clear()
     assert api_client.post("/analyze", json=VALID_PAYLOAD).status_code == 200
+
+
+# --- /analyze/stream: the analysis as Server-Sent Events ---
+
+STREAM_URL = "/analyze/stream"
+
+
+def parse_events(response):
+    """[(event, data), ...] from the text of an SSE response (pings are skipped)."""
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    events = []
+    for block in response.text.split("\n\n"):
+        fields = dict(line.split(": ", 1) for line in block.splitlines() if line[:1] != ":")
+        if fields:
+            events.append((fields["event"], json.loads(fields["data"])))
+    return events
+
+
+def test_the_steps_arrive_in_order_and_the_result_is_last(api_client, fake_model, fake_finder):
+    fake_finder.results = [DOCKER_RESOURCES]
+
+    events = parse_events(api_client.post(STREAM_URL, json=VALID_PAYLOAD))
+
+    # finding_resources appears once, although several nodes work on it
+    assert events[:-1] == [
+        ("step", {"step": "extracting_skills"}),
+        ("step", {"step": "reviewing_gaps"}),
+        ("step", {"step": "finding_resources"}),
+    ]
+    name, result = events[-1]
+    assert name == "result"
+    assert set(result) == {"thread_id", "analysis"}  # the same answer as /analyze
+    assert result["analysis"]["learning_resources"] == [DOCKER_RESOURCES.model_dump()]
+
+
+def test_a_streamed_analysis_can_be_resumed(api_client, fake_model):
+    _, result = parse_events(api_client.post(STREAM_URL, json=VALID_PAYLOAD))[-1]
+
+    response = api_client.post(
+        f"/analyze/{result['thread_id']}/resume", json={"write_letter": True}
+    )
+
+    assert response.status_code == 200
+    assert response.json()["cover_letter"]
+
+
+def test_the_stream_never_contains_the_cv(api_client, fake_model):
+    # LangGraph's own events include the whole state: only step names may go out
+    payload = {**VALID_PAYLOAD, "cv_text": "Jane Doe, jane@example.com"}
+
+    response = api_client.post(STREAM_URL, json=payload)
+
+    assert parse_events(response)[-1][0] == "result"
+    assert "Jane Doe" not in response.text
+    assert "jane@example.com" not in response.text
+
+
+def test_a_rate_limit_becomes_an_error_event(api_client, fake_model):
+    fake_model.errors[SkillExtraction] = rate_limit_error(retry_after="7")
+
+    response = api_client.post(STREAM_URL, json=VALID_PAYLOAD)
+
+    name, error = parse_events(response)[-1]
+    assert name == "error"
+    assert error["retry_after"] == 7
+    assert "secret details" not in response.text
+
+
+def test_any_other_failure_becomes_an_error_event(api_client, fake_model):
+    fake_model.errors[SkillExtraction] = RuntimeError("Groq is down")
+
+    response = api_client.post(STREAM_URL, json=VALID_PAYLOAD)
+
+    name, error = parse_events(response)[-1]
+    assert name == "error"
+    assert error["retry_after"] is None
+    assert "Groq is down" not in response.text
+
+
+def test_a_failed_step_is_reported_in_the_result(api_client, fake_model):
+    fake_model.errors[GapReview] = RuntimeError("Groq is down")
+
+    name, result = parse_events(api_client.post(STREAM_URL, json=VALID_PAYLOAD))[-1]
+
+    assert name == "result"
+    assert result["analysis"]["incomplete_steps"] == ["gap_review"]
+
+
+def test_invalid_input_is_a_normal_422(api_client, fake_model):
+    # Validation runs before the stream starts, so the status code can still say it
+    assert api_client.post(STREAM_URL, json={"cv_text": "x"}).status_code == 422
+
+
+class LockFreedWhenSomeoneWaits(asyncio.Lock):
+    """A lock whose other holder finishes as soon as a request starts to wait for it."""
+
+    async def acquire(self):
+        if self.locked():
+            asyncio.get_running_loop().call_soon(self.release)
+        return await super().acquire()
+
+
+def test_a_waiting_request_is_told_that_it_is_queued(api_client, fake_model):
+    lock = LockFreedWhenSomeoneWaits()
+    app.dependency_overrides[get_run_lock] = lambda: lock  # the run_lock fixture removes it
+    hold(lock)
+
+    events = parse_events(api_client.post(STREAM_URL, json=VALID_PAYLOAD))
+
+    assert events[0] == ("queued", {})
+    assert events[1] == ("step", {"step": "extracting_skills"})
+    assert events[-1][0] == "result"
+
+
+def test_waiting_too_long_becomes_an_error_event(api_client, fake_model, run_lock, monkeypatch):
+    monkeypatch.setattr("jobpilot.ai_service.main.RUN_WAIT_SECONDS", 0.01)
+    hold(run_lock)
+
+    queued, (name, error) = parse_events(api_client.post(STREAM_URL, json=VALID_PAYLOAD))
+
+    assert queued == ("queued", {})
+    assert name == "error"
+    assert error["retry_after"] == BUSY_RETRY_AFTER
+
+
+def test_a_streamed_and_a_normal_analysis_never_run_at_the_same_time(fake_model, slow_graph):
+    post_together(("/analyze", VALID_PAYLOAD), (STREAM_URL, VALID_PAYLOAD))
+
+    assert slow_graph.max_active == 1
+
+
+class HangingModel:
+    """A model whose answer never comes; it records that its call was cancelled."""
+
+    def __init__(self):
+        self.cancelled = False
+
+    def with_structured_output(self, schema, **kwargs):
+        return self
+
+    async def ainvoke(self, messages):
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+
+
+def test_a_client_that_leaves_stops_the_run_and_frees_the_lock(run_lock):
+    model = HangingModel()
+    app.dependency_overrides[get_chat_model] = lambda: model
+    body = json.dumps(VALID_PAYLOAD).encode()
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "POST",
+        "path": STREAM_URL,
+        "raw_path": STREAM_URL.encode(),
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json")],
+    }
+
+    async def run():
+        """Talk ASGI directly: the test clients cannot disconnect in the middle."""
+        left = asyncio.Event()
+        messages = [{"type": "http.request", "body": body, "more_body": False}]
+
+        async def receive():
+            if messages:
+                return messages.pop()
+            await left.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            if b"extracting_skills" in message.get("body", b""):
+                assert run_lock.locked()
+                left.set()  # the client leaves after the first step
+
+        async with asyncio.timeout(5):
+            await app(scope, receive, send)
+
+    try:
+        asyncio.run(run())
+    finally:
+        app.dependency_overrides.pop(get_chat_model)
+
+    assert model.cancelled
+    assert not run_lock.locked()
+
+
+@pytest.mark.parametrize("path", ["/analyze", STREAM_URL])
+def test_both_endpoints_return_the_same_analysis(api_client, fake_model, path):
+    response = api_client.post(path, json=VALID_PAYLOAD)
+
+    body = response.json() if path == "/analyze" else parse_events(response)[-1][1]
+    assert body["analysis"]["missing_skills"] == ["Docker"]
+    assert body["analysis"]["match_score"] == 0.5
