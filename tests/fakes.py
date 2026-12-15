@@ -7,6 +7,8 @@ puts the tests/ folder on sys.path. Fixtures belong in conftest.py; plain classe
 from dataclasses import dataclass, field
 from itertools import count
 
+import httpx
+from groq import BadRequestError
 from langchain_core.messages import AIMessage
 
 from jobpilot.ai_service.schemas import SkillResources
@@ -145,6 +147,20 @@ def submit_call(**urls_per_skill: list[str]) -> AIMessage:
         {"skill": skill.replace("_", " "), "urls": urls} for skill, urls in urls_per_skill.items()
     ]
     return tool_call_message("SubmitLearningPlan", {"selections": selections})
+
+
+def tool_use_failed_error(failed_generation: str) -> BadRequestError:
+    """Groq's 400 when the model answered with text although it had to call a tool."""
+    request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    error = {
+        "message": "Tool choice is required, but model did not call a tool",
+        "type": "invalid_request_error",
+        "code": "tool_use_failed",
+        "failed_generation": failed_generation,
+    }
+    return BadRequestError(
+        "Error code: 400", response=httpx.Response(400, request=request), body={"error": error}
+    )
 
 
 class FakeResourceFinder:

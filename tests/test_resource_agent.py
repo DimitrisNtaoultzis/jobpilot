@@ -1,3 +1,4 @@
+import pytest
 from fakes import search_call, submit_call, tool_call_message
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
@@ -9,6 +10,7 @@ from jobpilot.ai_service.resource_agent import (
     build_messages,
     format_results,
     parse_plan,
+    recover_submit_call,
     select_resources,
 )
 from jobpilot.ai_service.schemas import ResourceMatch, SkillResources
@@ -197,3 +199,26 @@ def test_parse_plan_gives_none_when_the_arguments_do_not_fit_the_schema():
     message = tool_call_message("SubmitLearningPlan", {"selections": [{"skill": "Docker"}]})
 
     assert parse_plan(message) is None  # "urls" is missing
+
+
+def test_recover_submit_call_rebuilds_the_tool_call_from_text():
+    text = '{"selections": [{"skill": "C++", "urls": []}]}'
+
+    message = recover_submit_call(text)
+
+    # A normal submit call, so the rest of the graph does not need to know the difference
+    assert parse_plan(message) == SubmitLearningPlan(
+        selections=[SkillSelection(skill="C++", urls=[])]
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "I could not find anything.",
+        '{"selections": [{"skill": "C++", "ur',  # cut off
+        '{"query": "C++ tutorial"}',  # the arguments of the other tool
+    ],
+)
+def test_recover_submit_call_gives_none_when_the_text_is_not_a_plan(text):
+    assert recover_submit_call(text) is None

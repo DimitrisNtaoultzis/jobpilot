@@ -4,6 +4,8 @@ Flow: the graph prefetches resources for every gap, then the LLM may search agai
 better queries and finally submits its choice. Python checks that choice before use.
 """
 
+import uuid
+
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from pydantic import BaseModel, Field, ValidationError
 
@@ -125,6 +127,25 @@ def parse_plan(message: AIMessage) -> SubmitLearningPlan | None:
             except ValidationError:
                 return None
     return None
+
+
+def recover_submit_call(text: str) -> AIMessage | None:
+    """Rebuild the SubmitLearningPlan call from a plan the LLM wrote as plain text, or None.
+
+    gpt-oss sometimes writes the arguments of the call as its answer instead of calling
+    the tool. The schema decides if the text is a plan; select_resources still checks
+    the URLs, exactly as for a normal call.
+    """
+    try:
+        plan = SubmitLearningPlan.model_validate_json(text)
+    except ValidationError:  # also raised for text that is not JSON
+        return None
+    tool_call = {
+        "name": SubmitLearningPlan.__name__,
+        "args": plan.model_dump(),
+        "id": f"recovered_{uuid.uuid4()}",
+    }
+    return AIMessage(content="", tool_calls=[tool_call])
 
 
 def select_resources(

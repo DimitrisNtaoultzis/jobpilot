@@ -2,7 +2,15 @@ import asyncio
 import uuid
 
 import pytest
-from fakes import TEXT, TOOLS, FakeModel, FakeResourceFinder, search_call, submit_call
+from fakes import (
+    TEXT,
+    TOOLS,
+    FakeModel,
+    FakeResourceFinder,
+    search_call,
+    submit_call,
+    tool_use_failed_error,
+)
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END
@@ -176,6 +184,32 @@ def test_resource_agent_must_submit_on_its_last_turn():
 
 def test_resource_agent_adds_no_message_when_the_llm_fails(caplog):
     model = FakeModel(turns=[RuntimeError("Groq is down")])
+
+    update = asyncio.run(resource_agent(agent_state(), make_runtime(model=model)))
+
+    assert update == {"agent_turns": 1}
+    assert "Resource agent failed" in caplog.text
+
+
+def test_resource_agent_recovers_a_plan_that_was_written_as_text(caplog):
+    rejected = '{"selections": [{"skill": "Docker", "urls": []}]}'
+    model = FakeModel(turns=[tool_use_failed_error(rejected)])
+    state = agent_state()
+
+    update = asyncio.run(resource_agent(state, make_runtime(model=model)))
+
+    [answer] = update["messages"]
+    assert update["agent_turns"] == 1
+    assert "Resource agent failed" not in caplog.text
+    # The explicit empty choice survives; the fallback would have shown the top result
+    final = {**state, "messages": [*state["messages"], answer], "agent_turns": 1}
+    assert route_after_agent(final) == "apply_resource_plan"
+    [entry] = apply_resource_plan(final)["result"].learning_resources
+    assert entry.resources == []
+
+
+def test_resource_agent_falls_back_when_the_rejected_text_is_not_a_plan(caplog):
+    model = FakeModel(turns=[tool_use_failed_error("Sorry, I cannot do that.")])
 
     update = asyncio.run(resource_agent(agent_state(), make_runtime(model=model)))
 

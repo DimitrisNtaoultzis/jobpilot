@@ -4,6 +4,7 @@ The rest of the service depends only on LangChain's generic BaseChatModel, so th
 provider can change here, and tests can swap in a fake model.
 """
 
+from groq import BadRequestError
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_groq import ChatGroq
 
@@ -22,3 +23,17 @@ def get_chat_model() -> BaseChatModel:
         timeout=60,  # seconds; every network call needs a timeout
         max_retries=2,  # retried on transient errors such as 429 or 5xx
     )
+
+
+def get_failed_generation(error: Exception) -> str | None:
+    """The model's answer inside a Groq "tool_use_failed" error, or None for other errors.
+
+    When a tool call is required but the model answers with text, Groq rejects the
+    request (400) and puts that text in the error. It is raw LLM output: validate it.
+    """
+    if not isinstance(error, BadRequestError) or not isinstance(error.body, dict):
+        return None
+    details = error.body.get("error")
+    if not isinstance(details, dict) or details.get("code") != "tool_use_failed":
+        return None
+    return details.get("failed_generation")

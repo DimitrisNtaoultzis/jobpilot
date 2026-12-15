@@ -17,6 +17,7 @@ from langgraph.types import interrupt
 from .cover_letter import write_cover_letter
 from .extraction import extract_skills
 from .gap_analysis import GapReview, apply_gap_review, review_gaps
+from .llm import get_failed_generation
 from .matching import compare_skills
 from .resource_agent import (
     LAST_TURN_REMINDER,
@@ -29,6 +30,7 @@ from .resource_agent import (
     build_messages,
     format_results,
     parse_plan,
+    recover_submit_call,
     select_resources,
 )
 from .schemas import AnalyzeResponse, SkillResources
@@ -158,11 +160,16 @@ async def resource_agent(state: AnalysisState, runtime: Runtime[AnalysisContext]
     model = runtime.context.model.bind_tools(tools, tool_choice="required")
     try:
         answer = await model.ainvoke(messages)
-    except Exception:
-        # Graceful degradation: no new AI message, so apply_resource_plan finds no plan
-        # and falls back to the top prefetch result for every gap.
-        logger.exception("Resource agent failed")
-        return {"agent_turns": turn}
+    except Exception as exc:
+        # The model may have written a good plan as text instead of calling the tool
+        rejected = get_failed_generation(exc)
+        answer = recover_submit_call(rejected) if rejected else None
+        if answer is None:
+            # Graceful degradation: no new AI message, so apply_resource_plan finds no
+            # plan and falls back to the top prefetch result for every gap.
+            logger.exception("Resource agent failed")
+            return {"agent_turns": turn}
+        logger.warning("Resource agent: recovered a plan written as text")
     return {"messages": [answer], "agent_turns": turn}
 
 
