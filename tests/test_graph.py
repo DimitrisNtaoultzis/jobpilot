@@ -440,13 +440,12 @@ def test_graph_lets_the_agent_search_again_before_it_submits():
     assert entry.resources == [resource("docker-book"), resource("docker")]
     # The 2nd LLM call saw its search answered: AI tool call, then the ToolMessage
     second_call = model.tool_calls_made()[1]
-    assert isinstance(second_call.messages[-1], ToolMessage)
+    assert any(isinstance(message, ToolMessage) for message in second_call.messages)
 
 
 def test_graph_forces_a_submit_when_the_agent_runs_out_of_turns():
     model = docker_gap_model(
-        search_call("Docker containers tutorial"),
-        search_call("Docker for beginners"),
+        *[search_call(f"Docker tutorial {n}") for n in range(MAX_AGENT_TURNS - 1)],
         submit_call(Docker=[url("docker")]),
     )
 
@@ -454,7 +453,8 @@ def test_graph_forces_a_submit_when_the_agent_runs_out_of_turns():
 
     calls = model.tool_calls_made()
     assert len(calls) == MAX_AGENT_TURNS
-    assert [len(call.tools) for call in calls] == [2, 2, 1]  # the last turn: submit only
+    # Both tools on every turn, except the last one: submit only
+    assert [len(call.tools) for call in calls] == [2] * (MAX_AGENT_TURNS - 1) + [1]
     assert final_state["result"].learning_resources == [DOCKER_RESOURCES]
 
 

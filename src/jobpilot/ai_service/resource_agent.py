@@ -14,7 +14,7 @@ from jobpilot.skills import normalize_skill
 from .schemas import ResourceMatch, SkillResources
 
 # The LLM gets at most this many turns; each turn resends the whole history (tokens).
-MAX_AGENT_TURNS = 3
+MAX_AGENT_TURNS = 2
 # Prefetch results per gap: every agent turn resends all of them, so keep it small.
 PREFETCH_LIMIT = 3
 # Results per agent search: more to choose from, because the prefetch was not enough.
@@ -73,8 +73,8 @@ Your task:
 - Leave out results about other topics, even related ones: a Kubernetes course is not a
   Docker course.
 - If no result for a gap is relevant, you may call SearchLearningResources with a better
-  query. You can search at most {MAX_AGENT_TURNS - 1} times in total, so search only when
-  it can help.
+  query. Searches allowed in total, for all gaps together: {MAX_AGENT_TURNS - 1}. Search
+  only when it can help.
 - If nothing relevant exists for a gap, choose an empty list for it. Nothing is better
   than an off-topic resource.
 - Finish by calling SubmitLearningPlan once, with one selection for every skill gap,

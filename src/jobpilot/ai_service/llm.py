@@ -21,7 +21,9 @@ def get_chat_model() -> BaseChatModel:
         temperature=0,  # stable output: the same input should give the same extraction
         reasoning_effort="low",  # fewer reasoning tokens (we have an 8K tokens/minute limit)
         timeout=60,  # seconds; every network call needs a timeout
-        max_retries=2,  # retried on transient errors such as 429 or 5xx
+        # Retries on 429, 5xx and network errors. On 429 the SDK waits as long as Groq asks
+        # (Retry-After, up to 60 s); one analysis can hit the tokens-per-minute limit twice.
+        max_retries=4,
     )
 
 
